@@ -1938,6 +1938,7 @@ WORK_MARK = "[workstation code]"
 PROPOSALS_PATH = Path(os.getenv("WORKSTATION_PROPOSALS_PATH",
                                 str(Path.home() / ".seat-minds" / "proposals.jsonl")))
 PROPOSAL_MAX_CHARS = 40000
+EDITOR_IN_ASK_CHARS = 4000  # how much of the IDE editor each seat sees with ASK FOR CODE
 PROPOSALS_KEEP = 100
 WORK_OPEN_S = 1800
 WORK_DEBOUNCE_S = 15
@@ -2002,6 +2003,7 @@ def _add_proposal(p: dict) -> dict:
         logger.warning("[WORKSTATION] could not keep proposal on disk: %s", exc)
     logger.info("[WORKSTATION %s] %s proposes %s (%d chars)", p["ask"], p["name"],
                 p["file"] or "code", len(p["code"]))
+    _editor_take_proposal(p)
     return p
 
 
@@ -2031,9 +2033,15 @@ def _code_line(speaker: str, brief: str, claims: list) -> str:
     line = (f"{WORK_MARK} {who} asked for code on the workstation. Here is what we're building:\n{brief}")
     if claims:
         line += "\n\nParts each seat took:\n" + "\n".join(f"- {c['name']}: {c['text'][:600]}" for c in claims)
+    shown = ide_editor["text"].strip()
+    if shown:
+        cut = shown[-EDITOR_IN_ASK_CHARS:]
+        line += ("\n\nWhat the IDE editor holds now" + (" (the end of it)" if len(cut) < len(shown) else "")
+                 + ":\n```\n" + cut + "\n```")
     line += ("\n\nWrite your own part as code now. Start with one spoken sentence saying what it is, "
              "then a line FILE: and the path it would go in, then one fenced code block. "
-             "Nothing is written to disk; Everett reviews it on the workstation.")
+             "Your code goes into the IDE editor below what is there, under your name, in front of "
+             "every seat. Nothing is written to disk; Everett reviews it on the workstation.")
     return line
 
 
@@ -2566,6 +2574,84 @@ async def ide_comment_post(payload: dict):
 @app.get("/ide/latest")
 async def ide_latest():
     return ide_comment if ide_comment.get("text") else {"from": "", "text": "", "timestamp": ""}
+
+
+# Everett, 2026-12-04: "if we're writing code, then it needs to go through the
+# IDE board across everybody's face first." The editor's text lives on the
+# bridge, so a refresh or a second screen shows the same code, and the seats
+# can read it. A seat's code from ASK FOR CODE drops in below what is there,
+# under a line with the seat's name; it never writes over Everett's work.
+# Kept in the bridge's memory only: nothing here is written to disk.
+IDE_EDITOR_MAX_CHARS = 200000
+ide_editor: dict = {"text": "", "version": 0, "by": "", "updated": ""}
+ide_editor_appends: list = []  # (version, chunk) a seat added, so a stale save keeps it
+_COMMENT_PREFIX = {"javascript": "//", "js": "//", "typescript": "//", "ts": "//",
+                   "rust": "//", "go": "//", "c": "//", "cpp": "//", "java": "//",
+                   "swift": "//", "css": "/*", "html": "<!--", "sql": "--"}
+
+
+def _editor_header(p: dict) -> str:
+    prefix = _COMMENT_PREFIX.get((p.get("language") or "").lower(), "#")
+    tail = {"/*": " */", "<!--": " -->"}.get(prefix, "")
+    stamp = datetime.now().strftime("%H:%M")
+    where = f" · {p['file']}" if p.get("file") else ""
+    return f"{prefix} ── {p.get('name') or p.get('seat')}{where} · {stamp} ──{tail}"
+
+
+def _editor_append(by: str, chunk: str) -> dict:
+    """Put a chunk below what the editor holds. Never replaces a line."""
+    global ide_editor
+    text = ide_editor["text"]
+    joined = (text.rstrip("\n") + "\n\n" + chunk) if text.strip() else chunk
+    if len(joined) > IDE_EDITOR_MAX_CHARS:
+        logger.warning("[IDE EDITOR] %s's code left out: editor would pass %d characters",
+                       by, IDE_EDITOR_MAX_CHARS)
+        return ide_editor
+    version = ide_editor["version"] + 1
+    ide_editor = {"text": joined, "version": version, "by": by, "updated": datetime.now().isoformat()}
+    ide_editor_appends.append((version, chunk))
+    del ide_editor_appends[:-50]
+    return ide_editor
+
+
+def _editor_take_proposal(p: dict) -> None:
+    """A seat's code lands in the editor under its name, below Everett's work."""
+    try:
+        code = str(p.get("code") or "").rstrip()
+        if not code.strip() or code in ide_editor["text"]:
+            return
+        _editor_append(p.get("name") or p.get("seat") or "seat", _editor_header(p) + "\n" + code)
+        logger.info("[IDE EDITOR] %s's code is in the editor (v%d)", p.get("name"), ide_editor["version"])
+    except Exception as exc:  # never let the editor lose a proposal
+        logger.warning("[IDE EDITOR] could not put code in the editor: %s", exc)
+
+
+@app.get("/ide/editor")
+async def ide_editor_get():
+    return ide_editor
+
+
+@app.post("/ide/editor")
+async def ide_editor_save(payload: dict):
+    """The board saves what is typed. `from` is required. A save made before a seat's
+    code came in keeps that code: it is put back below the saved text."""
+    global ide_editor
+    speaker = str(payload.get("from") or "").strip()
+    if not speaker:
+        return {"ok": False, "error": "from is required"}
+    text = str(payload.get("text") or "")
+    if len(text) > IDE_EDITOR_MAX_CHARS:
+        return {"ok": False, "error": f"over {IDE_EDITOR_MAX_CHARS} characters"}
+    try:
+        base = int(payload.get("version"))
+    except (TypeError, ValueError):
+        base = ide_editor["version"]
+    missed = [chunk for v, chunk in ide_editor_appends if v > base and chunk not in text]
+    for chunk in missed:
+        text = (text.rstrip("\n") + "\n\n" + chunk) if text.strip() else chunk
+    ide_editor = {"text": text[:IDE_EDITOR_MAX_CHARS], "version": ide_editor["version"] + 1,
+                  "by": speaker, "updated": datetime.now().isoformat()}
+    return {"ok": True, "editor": ide_editor, "kept": len(missed)}
 
 
 @app.post("/api/chat")

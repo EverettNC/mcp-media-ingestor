@@ -154,6 +154,76 @@ class SeatPickerTests(unittest.TestCase):
             self.assertEqual(sent[seat].got[-1]["from"], "everett")
 
 
+class EditorOnTheBridgeTests(unittest.TestCase):
+    """Everett, 2026-12-04: seats' code drops into the IDE editor under the seat's name,
+    below his work and never over it; the editor is kept on the bridge, not on disk."""
+
+    def room(self):
+        import test_the_table_is_the_family as t
+        room, touched = t._run_cut(
+            ("_editor_header", "_editor_append", "_editor_take_proposal", "ide_editor_get", "ide_editor_save"),
+            {"ide_editor": {"text": "", "version": 0, "by": "", "updated": ""}, "ide_editor_appends": [],
+             "IDE_EDITOR_MAX_CHARS": 200000,
+             "_COMMENT_PREFIX": {"javascript": "//", "html": "<!--", "css": "/*"}})
+        return t, room, touched
+
+    def test_seat_code_goes_below_everetts_work(self):
+        t, room, touched = self.room()
+        t._go(room["ide_editor_save"]({"from": "everett", "text": "my_work = 1", "version": 0}))
+        room["_editor_take_proposal"]({"seat": "opus5", "name": "Opus 5", "file": "a.py",
+                                       "language": "python", "code": "def a():\n    return 1"})
+        text = room["ide_editor"]["text"]
+        self.assertTrue(text.startswith("my_work = 1\n\n# ── Opus 5 · a.py · "))
+        self.assertTrue(text.endswith("def a():\n    return 1"))
+        self.assertEqual(room["ide_editor"]["by"], "Opus 5")
+        self.assertEqual(touched, [])
+
+    def test_same_code_twice_lands_once(self):
+        t, room, touched = self.room()
+        p = {"seat": "fable5", "name": "Fable 5", "language": "javascript", "code": "let x = 1;"}
+        room["_editor_take_proposal"](p)
+        room["_editor_take_proposal"](p)
+        self.assertEqual(room["ide_editor"]["text"].count("let x = 1;"), 1)
+        self.assertTrue(room["ide_editor"]["text"].startswith("// ── Fable 5 · "))
+
+    def test_a_stale_save_keeps_the_seats_code(self):
+        t, room, touched = self.room()
+        t._go(room["ide_editor_save"]({"from": "everett", "text": "mine", "version": 0}))
+        base = room["ide_editor"]["version"]
+        room["_editor_take_proposal"]({"seat": "opus55", "name": "Opus 5.5", "code": "seat_part = 2"})
+        out = t._go(room["ide_editor_save"]({"from": "everett", "text": "mine, edited", "version": base}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["kept"], 1)
+        self.assertIn("mine, edited", out["editor"]["text"])
+        self.assertIn("seat_part = 2", out["editor"]["text"])
+
+    def test_save_needs_a_speaker(self):
+        t, room, touched = self.room()
+        out = t._go(room["ide_editor_save"]({"text": "x"}))
+        self.assertFalse(out["ok"])
+        self.assertEqual(room["ide_editor"]["version"], 0)
+
+    def test_every_proposal_reaches_the_editor_and_seats_see_it(self):
+        add = MAIN.split("def _add_proposal")[1].split("\ndef ")[0]
+        self.assertIn("_editor_take_proposal(p)", add)
+        line = MAIN.split("def _code_line")[1].split("\ndef ")[0]
+        self.assertIn('ide_editor["text"]', line)
+
+    def test_nothing_is_written_to_disk(self):
+        part = MAIN.split("IDE_EDITOR_MAX_CHARS = ")[1].split('@app.post("/api/chat")')[0]
+        for word in ("open(", "write_text", "PROPOSALS_PATH", ".write("):
+            self.assertNotIn(word, part)
+
+    def test_page_saves_and_never_writes_over(self):
+        self.assertIn('oninput="ideSaveSoon()"', HTML)
+        self.assertIn("setInterval(pollEditor", HTML)
+        fn = HTML.split("function wsOpenInEditor")[1].split("function wsRenderCrew")[0]
+        self.assertNotIn("ed.value = p.code", fn)
+        self.assertIn("ed.value.replace(/\\s+$/, '') + '\\n\\n'", fn)
+        poll = HTML.split("async function pollEditor")[1].split("async function ideEnter")[0]
+        self.assertIn("if (ideEditorDirty || ideSaving) return;", poll)
+
+
 class WorkstationSeatTests(unittest.TestCase):
     def setUp(self):
         self.saved = {k: getattr(w, k) for k in ("ask_claude", "current_code_ask", "post_proposal", "speak")}

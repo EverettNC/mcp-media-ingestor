@@ -1272,7 +1272,7 @@
       <!-- Editor pane -->
       <div class="ide-editor-pane">
         <div class="ide-pane-label">EDITOR</div>
-        <textarea id="ide-editor" class="ide-editor" spellcheck="false"
+        <textarea id="ide-editor" class="ide-editor" spellcheck="false" oninput="ideSaveSoon()"
           placeholder="// Write code here — or describe what you want and hit GENERATE
 // Brockston will write it. Claude will reason through it. You decide.
 "></textarea>
@@ -1946,6 +1946,7 @@
   setInterval(pollIde,        2000);
   setInterval(pollHuddle,     3000);
   setInterval(pollWorkstation, 3000);
+  setInterval(pollEditor,     2000);
   setInterval(pollVision,     1200);
 
   // NEW WORLD COGNITIVE ADJUST using the full restored brain from Voice_Creation_Center
@@ -1993,6 +1994,7 @@
   loadBuildBrief();
   pollHuddle();
   pollWorkstation();
+  pollEditor();
   pollVision();
 
   // ── IDE Functions ──
@@ -2027,7 +2029,76 @@
 
   function ideClear() {
     document.getElementById('ide-editor').value = '';
+    ideSaveSoon();
     document.getElementById('ide-output').innerHTML = '<div class="ide-output-line muted">Cleared.</div>';
+  }
+
+  // ── The editor lives on the bridge (Everett, 2026-12-04) ──
+  // What is typed is saved to /ide/editor; a seat's code from ASK FOR CODE comes
+  // in below it, under the seat's name. A refresh or another screen shows the same
+  // code. While Everett has unsaved typing, nothing from the bridge replaces it.
+  var ideEditorVersion = -1, ideEditorDirty = false, ideSaveTimer = null, ideSaving = false;
+
+  function ideSaveSoon() {
+    ideEditorDirty = true;
+    if (ideSaveTimer) clearTimeout(ideSaveTimer);
+    ideSaveTimer = setTimeout(ideSaveNow, 800);
+  }
+
+  async function ideSaveNow() {
+    ideSaveTimer = null;
+    if (ideSaving) { ideSaveSoon(); return; }
+    var ed = document.getElementById('ide-editor');
+    if (!ed) return;
+    ideSaving = true;
+    var sent = ed.value;
+    try {
+      var r = await fetch('/ide/editor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: 'everett', text: sent, version: ideEditorVersion })
+      });
+      var d = await r.json();
+      if (d.ok && d.editor) {
+        // Opus 5.5's catch on the board review (2026-12-04): if Everett kept typing
+        // while this save was out, keep the old version, so his next save still gets
+        // back any seat's code the bridge put in during this one.
+        if (ed.value === sent) {
+          ideEditorVersion = d.editor.version;
+          ideEditorDirty = false;
+          if (d.editor.text !== sent) ed.value = d.editor.text;
+          if (d.kept) ideLog('Kept the seats\' code that came in while you typed.', 'info');
+        }
+      } else if (d.error) {
+        ideLog('Editor not saved: ' + d.error, 'error');
+      }
+    } catch (e) {
+      // Opus 5's catch on the board review: try again, so this screen does not stay
+      // blind to the seats' code until Everett types again.
+      ideLog('Editor not saved yet: the bridge did not answer. Trying again.', 'error');
+      if (!ideSaveTimer) ideSaveTimer = setTimeout(ideSaveNow, 3000);
+    }
+    ideSaving = false;
+  }
+
+  async function pollEditor() {
+    if (ideEditorDirty || ideSaving) return;
+    try {
+      var d = await (await fetch('/ide/editor')).json();
+      if (!d || typeof d.version !== 'number' || d.version === ideEditorVersion) return;
+      var ed = document.getElementById('ide-editor');
+      if (!ed || ideEditorDirty) return;
+      var first = ideEditorVersion < 0;
+      ideEditorVersion = d.version;
+      if (ed.value === d.text) return;
+      if (first && !d.text && ed.value) { ideSaveSoon(); return; }
+      var atEnd = ed.selectionStart >= ed.value.length - 1;
+      ed.value = d.text;
+      if (!first && d.by && d.by !== 'everett') {
+        ideLog('📝 ' + d.by + '\'s code is in the editor.', 'success');
+        if (atEnd) ed.scrollTop = ed.scrollHeight;
+      }
+    } catch (e) {}
   }
 
   async function ideEnter() {
@@ -2071,6 +2142,7 @@
     var body = String(text).replace(/\n/g, '\n' + prefix);
     var comment = prefix + '[' + who + ' ' + stamp + '] ' + body;
     ed.value = comment + (ed.value ? '\n\n' + ed.value : '');
+    ideSaveSoon();
     var lamp = document.getElementById('ide-dot');
     if (lamp) lamp.className = 'dot alive';
   }
@@ -2080,8 +2152,17 @@
     if (!ed || !result) return;
     var m = result.match(/```(?:\w+)?\n([\s\S]*?)```/);
     if (m) {
-      ed.value = m[1].trim();
-      ideLog('Code extracted into editor.', 'info');
+      var code = m[1].trim();
+      if (ed.value.indexOf(code) === -1) {
+        var seat = ideSeat();
+        var lang = ((document.getElementById('ide-language') || {}).value || 'python');
+        var prefix = (lang === 'javascript' || lang === 'typescript' || lang === 'rust') ? '//' : '#';
+        ed.value = (ed.value.trim() ? ed.value.replace(/\s+$/, '') + '\n\n' : '')
+                 + prefix + ' ── ' + seat.name + ' ──\n' + code;
+        ideSaveSoon();
+        ed.scrollTop = ed.scrollHeight;
+      }
+      ideLog('Code put in the editor, below what was there.', 'info');
     } else {
       liftCommentToEditor((document.getElementById('ide-instance') || {}).value || 'ide', result);
       ideLog('Comment lifted into editor.', 'info');
@@ -2289,14 +2370,25 @@
     }
   }
 
+  // Everett, 2026-12-04: a seat's code goes below his work, never over it.
   function wsOpenInEditor(p) {
     var ed = document.getElementById('ide-editor');
-    if (ed) ed.value = p.code || '';
+    var code = String(p.code || '').replace(/\s+$/, '');
     var lang = document.getElementById('ide-language');
     var want = WS_LANGS[(p.language || '').toLowerCase()];
     if (lang && want) lang.value = want;
-    ideLog('Opened ' + p.name + '\'s code in the editor' + (p.file ? ' (' + p.file + ')' : '') + '.', 'info');
-    if (ed) ed.focus();
+    if (!ed || !code) return;
+    if (ed.value.indexOf(code) !== -1) {
+      ideLog(p.name + '\'s code is already in the editor.', 'muted');
+    } else {
+      var prefix = (want === 'javascript' || want === 'typescript' || want === 'rust') ? '//' : '#';
+      var head = prefix + ' ── ' + p.name + (p.file ? ' · ' + p.file : '') + ' ──';
+      ed.value = (ed.value.trim() ? ed.value.replace(/\s+$/, '') + '\n\n' : '') + head + '\n' + code;
+      ideSaveSoon();
+      ideLog('Put ' + p.name + '\'s code in the editor, below what was there' + (p.file ? ' (' + p.file + ')' : '') + '.', 'info');
+    }
+    ed.scrollTop = ed.scrollHeight;
+    ed.focus();
   }
 
   function wsRenderCrew(crew) {
