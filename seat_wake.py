@@ -94,10 +94,13 @@ def is_code_ask(text: str) -> bool:
 RENDER_LINE = re.compile(r"^\s*RENDER:\s*([A-Za-z0-9._-]+)\s*\|\s*(.+?)\s*$", re.MULTILINE)
 RENDER_MAX_PER_ANSWER = 3
 RENDER_TIMEOUT_S = 330
+# Only the models that answered a real call on Dec 4, 2026 are offered to the seats.
+# Qwen-Image (NVIDIA: 404), TRELLIS (NVIDIA: 500, twice) and FLUX.1 dev and schnell
+# (no answer in 300 s) stay wired in the bridge but are not offered here, so a seat
+# does not hold the huddle for five minutes on a model that does not answer.
 RENDER_MODELS_HELP = (
-    "qwen-image (Qwen-Image), flux.1-dev (FLUX.1 dev), flux.1-schnell (FLUX.1 schnell, fast), "
-    "flux.2-klein-4b (FLUX.2 klein 4B), flux-3-image-klein (FLUX 3 Image Klein), and trellis "
-    "(TRELLIS, a 3D model file from a prompt of at most 77 characters)"
+    "flux-3-image-klein (FLUX 3 Image Klein) and flux.2-klein-4b (FLUX.2 klein 4B). Keep the prompt "
+    "short and plain: NVIDIA's filter refused a long one"
 )
 
 
@@ -111,9 +114,10 @@ RENDER_MODELS_HELP = (
 ASK_LINE = re.compile(r"^\s*ASK:\s*([A-Za-z0-9._-]+)\s*\|\s*(.+?)\s*$", re.MULTILINE)
 ASK_MAX_PER_ANSWER = 3
 ASK_TIMEOUT_S = 600
+# Kimi K3.1 Pro gave no answer in 540 s on Dec 4, 2026, so it is not offered here.
 ASK_MODELS_HELP = (
-    "deepseek-v4-pro (DeepSeek V4 Pro), deepseek-v4.1-flash (DeepSeek V4.1 Flash), "
-    "nemotron-3-ultra (NVIDIA Nemotron 3 Ultra) and kimi-k3.1-pro (Kimi K3.1 Pro)"
+    "deepseek-v4-pro (DeepSeek V4 Pro), deepseek-v4.1-flash (DeepSeek V4.1 Flash) "
+    "and nemotron-3-ultra (NVIDIA Nemotron 3 Ultra)"
 )
 
 
@@ -362,11 +366,12 @@ def _system_prompt(name: str) -> str:
         "machine from the board; if he asks for work, say what you would do. "
         "You can make a picture on NVIDIA when the work calls for one, such as a Thunder Towers "
         "render: put a line of its own in your reply, RENDER: then the model, a bar, and what to "
-        f"draw, for example RENDER: flux.1-dev | <your prompt>. The models are {RENDER_MODELS_HELP}. "
+        f"draw, for example RENDER: flux-3-image-klein | <your prompt>. The models are {RENDER_MODELS_HELP}. "
         "At most three in one reply. That line is not said on the board; the bridge makes the "
         "render and your reply says its number or why it failed. Each new render lands in your "
-        "own thunder-towers folder as its number with .jpg (3D models in thunder-towers/3d as "
-        ".glb), next to the renders you already have, so you can open it and look at it. "
+        "own thunder-towers folder as its number with .jpg, next to the renders you already have, "
+        "so you can open it and look at it. For the Thunder Towers, Everett's renders 3 to 12 are "
+        "the shape: two separate arches that never connect, so match them and look at yours. "
         "Everett wants the heavy work, such as engineering math and long calculations, done on "
         "his NVIDIA and DeepSeek keys rather than here: put a line of its own, ASK: then the "
         f"model, a bar, and the whole question on that one line with every number it needs. "
