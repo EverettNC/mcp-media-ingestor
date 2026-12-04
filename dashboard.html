@@ -1602,7 +1602,11 @@
           document.getElementById('everett-ring').classList.remove('speaking');
           document.getElementById('everett-card').classList.remove('active');
         }, 3000);
-        addLog('Everett · Live Audio', text, 'everett');
+        // Everett 2026-12-04: the porch mic's one- and two-word scraps ("and",
+        // "at the") filled the channel log. They still show in the live
+        // transcript above; only lines of three words or more go in the log.
+        const porchScrap = d.source === 'porch' && text.split(/\s+/).filter(Boolean).length < 3;
+        if (!porchScrap) addLog('Everett · Live Audio', text, 'everett');
         document.getElementById('last-update').textContent = 'Last update: ' + new Date().toTimeString().slice(0,8);
       }
     } catch(e) {}
