@@ -1981,6 +1981,8 @@
   setInterval(pollHuddle,     3000);
   setInterval(pollWorkstation, 3000);
   setInterval(pollEditor,     2000);
+  setInterval(pollRendersMade, 4000);
+  setInterval(pollThinkAnswers, 4000);
   setInterval(pollVision,     1200);
 
   // NEW WORLD COGNITIVE ADJUST using the full restored brain from Voice_Creation_Center
@@ -2027,6 +2029,9 @@
   pollIde();
   loadBuildBrief();
   pollHuddle();
+  showTTRenders();
+  pollRendersMade();
+  pollThinkAnswers();
   pollWorkstation();
   pollEditor();
   pollVision();
@@ -2347,12 +2352,101 @@
     }
   }
 
+  // Everett, 2026-12-04: he sees the same Thunder Towers renders the seats work from.
+  async function showTTRenders() {
+    try {
+      var d = await (await fetch('/renders/thunder-towers')).json();
+      var out = document.getElementById('ide-output');
+      ideLog('🖼 Thunder Towers renders the seats are working from:', 'info');
+      var row = document.createElement('div');
+      row.className = 'ide-output-line';
+      row.style.display = 'flex'; row.style.flexWrap = 'wrap'; row.style.gap = '6px';
+      (d.renders || []).forEach(function (n) {
+        var a = document.createElement('a');
+        a.href = '/renders/thunder-towers/' + encodeURIComponent(n); a.target = '_blank';
+        var img = document.createElement('img');
+        img.src = a.href; img.alt = 'Render ' + n.replace('.jpg', '');
+        img.title = img.alt; img.style.height = '110px'; img.style.borderRadius = '4px';
+        a.appendChild(img); row.appendChild(a);
+      });
+      out.appendChild(row);
+      out.scrollTop = out.scrollHeight;
+    } catch (e) {}
+  }
+
+  // Everett, 2026-12-04: the seats make their own renders on NVIDIA. Each new one
+  // shows here as it lands: who made it, on which model, what they asked for.
+  var ttMadeSeen = null;
+  async function pollRendersMade() {
+    try {
+      var d = await (await fetch('/renders/thunder-towers/made')).json();
+      var made = d.made || [];
+      var first = ttMadeSeen === null;
+      if (first) ttMadeSeen = {};
+      made.forEach(function (m) {
+        var key = m.file + '|' + m.timestamp;
+        if (ttMadeSeen[key]) return;
+        ttMadeSeen[key] = true;
+        if (first) return;
+        var out = document.getElementById('ide-output');
+        var url = '/renders/thunder-towers/' + m.file;
+        ideLog('🖼 ' + m.from + ' made ' + (m.kind === '3d' ? '3D model ' : 'render ') + m.number +
+               ' with ' + m.model_name + ': ' + m.prompt, 'success');
+        var row = document.createElement('div');
+        row.className = 'ide-output-line';
+        var a = document.createElement('a');
+        a.href = url; a.target = '_blank';
+        if (m.kind === '3d') {
+          a.textContent = 'Open 3D model ' + m.number + ' (.glb)';
+        } else {
+          var img = document.createElement('img');
+          img.src = url; img.alt = 'Render ' + m.number;
+          img.title = img.alt; img.style.height = '160px'; img.style.borderRadius = '4px';
+          a.appendChild(img);
+        }
+        row.appendChild(a);
+        out.appendChild(row);
+        out.scrollTop = out.scrollHeight;
+      });
+    } catch (e) {}
+  }
+
+  // Everett, 2026-12-04: the heavy work goes to DeepSeek and NVIDIA's models. Each
+  // answer shows here under that model's name, never as the seat's words.
+  var thinkSeen = null;
+  async function pollThinkAnswers() {
+    try {
+      var d = await (await fetch('/think/answers')).json();
+      var list = d.answers || [];
+      var first = thinkSeen === null;
+      if (first) thinkSeen = {};
+      list.forEach(function (m) {
+        var key = m.file + '|' + m.timestamp;
+        if (thinkSeen[key]) return;
+        thinkSeen[key] = true;
+        if (first) return;
+        ideLog('🧮 ' + m.model_name + ' answered ' + m.from + ' (answer ' + m.number + ', ' + m.chars +
+               ' characters): ' + m.answer_start + (m.chars > m.answer_start.length ? ' …' : ''), 'info');
+        var out = document.getElementById('ide-output');
+        var row = document.createElement('div');
+        row.className = 'ide-output-line';
+        var a = document.createElement('a');
+        a.href = '/think/answers/' + m.file; a.target = '_blank';
+        a.textContent = 'Open answer ' + m.number + ' in full';
+        row.appendChild(a);
+        out.appendChild(row);
+        out.scrollTop = out.scrollHeight;
+      });
+    } catch (e) {}
+  }
+
   async function pollHuddle() {
     try {
       var d = await (await fetch('/huddle/latest')).json();
       if (!d || !d.id) return;
       if (!huddleId) huddleId = d.id;
       if (d.id !== huddleId) { huddleId = d.id; huddleSeen = {}; }
+
       (d.claims || []).forEach(function (c) {
         var key = c.seat + '|' + c.timestamp;
         if (huddleSeen[key]) return;

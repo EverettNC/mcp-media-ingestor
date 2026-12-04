@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -475,38 +476,33 @@ def _load_dotenv_file(path: Path, overwrite: bool = False) -> None:
 _load_dotenv_file(_ENV_PATH, overwrite=False)
 
 
+# Keys are edible (Everett, 2026-12-04): a dropped key lives only in this
+# running bridge's memory. Nothing is written to disk or to the keychain, and
+# every key is gone when the bridge stops. Make a new key when one is needed.
+_LINK_MEMORY: dict[str, str] = {}
+
+
+def _keychain_purge_leftovers() -> None:
+    """Remove any key an older bridge left in the macOS keychain."""
+    for account in _LINKS:
+        while subprocess.run(
+            ["security", "delete-generic-password", "-s", _LINK_KEYCHAIN_SERVICE, "-a", account],
+            capture_output=True,
+            text=True,
+        ).returncode == 0:
+            pass
+
+
 def _keychain_has(account: str) -> bool:
-    result = subprocess.run(
-        ["security", "find-generic-password", "-s", _LINK_KEYCHAIN_SERVICE, "-a", account],
-        capture_output=True,
-        text=True,
-    )
-    return result.returncode == 0
+    return bool(_LINK_MEMORY.get(account))
 
 
 def _keychain_get(account: str) -> str:
-    result = subprocess.run(
-        ["security", "find-generic-password", "-s", _LINK_KEYCHAIN_SERVICE, "-a", account, "-w"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        return ""
-    return (result.stdout or "").strip()
+    return _LINK_MEMORY.get(account, "")
 
 
 def _keychain_set(account: str, secret: str) -> tuple[bool, str]:
-    result = subprocess.run(
-        [
-            "security", "add-generic-password", "-U",
-            "-s", _LINK_KEYCHAIN_SERVICE, "-a", account, "-w", secret,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or f"keychain write failed ({result.returncode})").strip()
-        return False, err
+    _LINK_MEMORY[account] = secret
     return True, ""
 
 
@@ -520,10 +516,8 @@ def _link_apply_runtime(link_id: str, secret: str) -> None:
 
 
 def _load_links_from_keychain() -> None:
-    for link_id in _LINKS:
-        secret = _keychain_get(link_id)
-        if secret:
-            _link_apply_runtime(link_id, secret)
+    # Nothing is loaded from storage: keys never outlive the bridge.
+    _keychain_purge_leftovers()
 
 
 def _links_status() -> dict:
@@ -537,7 +531,7 @@ def _links_status() -> dict:
         })
     return {
         "ok": True,
-        "store": "keychain",
+        "store": "memory",
         "service": _LINK_KEYCHAIN_SERVICE,
         "links": links,
     }
@@ -1902,6 +1896,354 @@ async def huddle_start(payload: dict):
     return {"status": "sent", "huddle": huddle}
 
 
+# Everett, 2026-12-04: "I have to be involved. I have to see the pictures."
+# The Thunder Towers renders the seats work from, served read-only to the board.
+_TT_RENDERS_DIR = Path.home() / "Thunder-Towers-renders"
+
+
+@app.get("/renders/thunder-towers")
+async def tt_renders_list():
+    names = sorted((p.name for p in _TT_RENDERS_DIR.glob("*.jpg") if re.fullmatch(r"\d{1,3}\.jpg", p.name)),
+                   key=lambda n: int(n.split(".")[0]))
+    return {"renders": names}
+
+
+# ── The seats make their own renders on NVIDIA (Everett, 2026-12-04) ─────────
+# "I want them to do our own updated" renders, on Qwen Image, Flux one, two and
+# three, and the 3D model: "they're all NVIDIA keys". The seats cannot make web
+# calls, so they ask here (seat_wake.py posts a seat's RENDER: line) and the
+# bridge calls NVIDIA's hosted API with the key dropped in the NVIDIA box. That
+# key lives in this bridge's memory only and goes only to NVIDIA.
+#
+# Model addresses are from NVIDIA's own pages on build.nvidia.com, read
+# 2026-12-04. Qwen-Image's page did not show its own address, and FLUX 3 Image
+# Klein's page did not show its fields; the first real call tells, and NVIDIA's
+# own error comes back word for word when it refuses.
+#
+# A new picture is the next number, N.jpg, in ~/Thunder-Towers-renders, the
+# folder the board already shows, and a copy goes into each seat's own
+# thunder-towers folder so the seat can look at it. A 3D model is N.glb in the
+# 3d folder beside them. made.jsonl there says who made each one, how, and when.
+_NVIDIA_GENAI = "https://ai.api.nvidia.com/v1/genai/"
+_NVCF_STATUS = "https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/"
+TT_RENDER_TIMEOUT_S = 300
+TT_SEAT_COPIES = ("opus55", "fable5")
+TT_RENDER_MODELS = {
+    "qwen-image": {"name": "Qwen-Image", "path": "qwen/qwen-image", "kind": "image",
+                   "body": {"width": 1024, "height": 1024, "steps": 50}},
+    "flux.1-dev": {"name": "FLUX.1 dev", "path": "black-forest-labs/flux.1-dev", "kind": "image",
+                   "body": {"width": 1024, "height": 1024, "steps": 50, "cfg_scale": 5, "mode": "base"}},
+    "flux.1-schnell": {"name": "FLUX.1 schnell", "path": "black-forest-labs/flux.1-schnell", "kind": "image",
+                       "body": {"width": 1024, "height": 1024, "steps": 4}},
+    "flux.2-klein-4b": {"name": "FLUX.2 klein 4B", "path": "black-forest-labs/flux.2-klein-4b", "kind": "image",
+                        "body": {"width": 1024, "height": 1024, "steps": 4}},
+    "flux-3-image-klein": {"name": "FLUX 3 Image Klein", "path": "black-forest-labs/flux-3-image-klein",
+                           "kind": "image", "body": {}},
+    "trellis": {"name": "TRELLIS 3D (Microsoft, on NVIDIA)", "path": "microsoft/trellis", "kind": "3d",
+                "body": {"mode": "text", "output_format": "glb"}, "prompt_max": 77},
+}
+_TT_TUNABLE = ("width", "height", "steps", "seed", "cfg_scale")
+_tt_render_lock = asyncio.Lock()
+
+
+def _tt_made_path() -> Path:
+    return _TT_RENDERS_DIR / "made.jsonl"
+
+
+def _tt_next_number() -> int:
+    nums = [int(p.stem) for p in list(_TT_RENDERS_DIR.glob("*.jpg")) + list((_TT_RENDERS_DIR / "3d").glob("*.glb"))
+            if p.stem.isdigit()]
+    return max(nums, default=0) + 1
+
+
+def _nvidia_post(path: str, body: dict, key: str) -> dict:
+    """POST to NVIDIA's hosted API and wait for the answer. The key is never logged."""
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json",
+               "Content-Type": "application/json"}
+    req = urllib.request.Request(_NVIDIA_GENAI + path, data=json.dumps(body).encode("utf-8"),
+                                 headers=headers, method="POST")
+    deadline = datetime.now().timestamp() + TT_RENDER_TIMEOUT_S
+    try:
+        with urllib.request.urlopen(req, timeout=TT_RENDER_TIMEOUT_S) as resp:
+            status, req_id, raw = resp.status, resp.headers.get("NVCF-REQID"), resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:600]
+        raise RuntimeError(f"NVIDIA answered {exc.code}: {detail}") from exc
+    # NVIDIA answers 202 while a long job runs; ask for it until it is done.
+    while status == 202 and req_id:
+        if datetime.now().timestamp() > deadline:
+            raise RuntimeError(f"NVIDIA did not finish within {TT_RENDER_TIMEOUT_S} s")
+        poll = urllib.request.Request(_NVCF_STATUS + req_id, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(poll, timeout=TT_RENDER_TIMEOUT_S) as resp:
+                status, raw = resp.status, resp.read()
+                req_id = resp.headers.get("NVCF-REQID") or req_id
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:600]
+            raise RuntimeError(f"NVIDIA answered {exc.code}: {detail}") from exc
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"NVIDIA's answer was not JSON ({len(raw)} bytes)") from exc
+
+
+def _nvidia_artifact(out: dict) -> tuple[bytes, Optional[int]]:
+    """The one file NVIDIA sent back, and its seed. Refused or filtered is an error, never a picture."""
+    art = (out.get("artifacts") or [None])[0]
+    if isinstance(art, dict):
+        reason = str(art.get("finishReason") or "SUCCESS")
+        if reason != "SUCCESS":
+            raise RuntimeError(f"NVIDIA finished with {reason}; no picture")
+        b64, seed = art.get("base64"), art.get("seed")
+    else:
+        b64, seed = out.get("image"), out.get("seed")
+    if not b64:
+        raise RuntimeError(f"NVIDIA's answer had no picture in it (fields: {', '.join(sorted(out)) or 'none'})")
+    if isinstance(b64, str) and b64.startswith("data:"):
+        b64 = b64.split(",", 1)[-1]
+    return base64.b64decode(b64), seed
+
+
+def _tt_keep(number: int, kind: str, data: bytes) -> str:
+    """Write the file, then copy it into each seat's own thunder-towers folder."""
+    if kind == "3d":
+        if data[:4] != b"glTF":
+            raise RuntimeError("NVIDIA's 3D file is not a GLB")
+        rel = f"3d/{number}.glb"
+        blob = data
+    else:
+        from PIL import Image
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=95)
+        rel = f"{number}.jpg"
+        blob = buf.getvalue()
+    for root in [_TT_RENDERS_DIR] + [Path.home() / ".seat-minds" / s / "thunder-towers" for s in TT_SEAT_COPIES]:
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_name(dest.name + ".part")
+        part.write_bytes(blob)
+        part.replace(dest)
+    return rel
+
+
+@app.get("/renders/thunder-towers/models")
+async def tt_render_models():
+    return {"nvidia_key_in_bridge": _keychain_has("nvidia"),
+            "models": [{"id": k, "name": m["name"], "kind": m["kind"], "nvidia": m["path"]}
+                       for k, m in TT_RENDER_MODELS.items()]}
+
+
+@app.get("/renders/thunder-towers/made")
+async def tt_renders_made(count: int = 50):
+    try:
+        lines = _tt_made_path().read_text(encoding="utf-8").splitlines()[-max(1, min(count, 200)):]
+    except FileNotFoundError:
+        lines = []
+    made = []
+    for line in lines:
+        try:
+            made.append(json.loads(line))
+        except ValueError:
+            continue
+    return {"made": made}
+
+
+@app.post("/renders/thunder-towers/generate")
+async def tt_render_generate(payload: dict):
+    """One render on NVIDIA. `from`, `model` and `prompt` are required."""
+    speaker = str(payload.get("from") or "").strip()
+    model_id = str(payload.get("model") or "").strip().lower()
+    prompt = str(payload.get("prompt") or "").strip()
+    if not speaker:
+        return {"ok": False, "error": "from is required"}
+    model = TT_RENDER_MODELS.get(model_id)
+    if not model:
+        return {"ok": False, "error": f"no model {model_id!r}; use one of {', '.join(TT_RENDER_MODELS)}"}
+    if not prompt:
+        return {"ok": False, "error": "prompt is empty"}
+    if len(prompt) > model.get("prompt_max", 10000):
+        return {"ok": False, "error": f"{model['name']} takes a prompt of at most {model.get('prompt_max', 10000)} characters"}
+    key = _keychain_get("nvidia")
+    if not key:
+        return {"ok": False, "error": "No NVIDIA key in the bridge. Paste it in the NVIDIA box on the board."}
+    body = {"prompt": prompt, **model["body"]}
+    for field in _TT_TUNABLE:
+        if payload.get(field) is not None:
+            body[field] = payload[field]
+    started = datetime.now()
+    try:
+        out = await asyncio.to_thread(_nvidia_post, model["path"], body, key)
+        data, seed = _nvidia_artifact(out)
+        async with _tt_render_lock:
+            number = _tt_next_number()
+            rel = await asyncio.to_thread(_tt_keep, number, model["kind"], data)
+    except Exception as exc:
+        logger.warning("[RENDER] %s on %s for %s failed: %s", model_id, model["path"], speaker, str(exc)[:300])
+        return {"ok": False, "model": model_id, "error": str(exc)[:700]}
+    record = {"number": number, "file": rel, "kind": model["kind"], "model": model_id, "model_name": model["name"],
+              "nvidia": model["path"], "from": speaker, "prompt": prompt, "seed": seed,
+              "settings": {k: v for k, v in body.items() if k != "prompt"},
+              "seconds": round((datetime.now() - started).total_seconds(), 1),
+              "timestamp": datetime.now().isoformat()}
+    with _tt_made_path().open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+    logger.info("[RENDER] %s made %s with %s in %ss", speaker, rel, model["name"], record["seconds"])
+    return {"ok": True, **record, "url": f"/renders/thunder-towers/{rel}"}
+
+
+# ── The seats hand heavy work to DeepSeek and NVIDIA's text models (Everett, 2026-12-04) ──
+# "So it's not charging me usage. I want them to use the benefit that we have with
+# the NVIDIA keys, with the DeepSeek for sure." A seat writes ASK: <model> | <question>
+# (seat_wake.py posts it here, from = the seat). The bridge sends it out with the key
+# in its memory, and the answer is kept as its own numbered file under the model's
+# name, never as the seat's words: ~/Thunder-Towers-renders/answers/N.txt, a copy in
+# each seat's thunder-towers/answers folder, and a line in asked.jsonl. The board
+# shows it as it lands.
+#
+# DeepSeek goes on the Ollama key Everett gave for DeepSeek: NVIDIA's own pages
+# (read 2026-12-04) mark DeepSeek V4.1 Flash's and V4 Pro's free NVIDIA endpoint
+# "Deprecated", and NVIDIA's model list does not carry them, while ollama.com's
+# list does. Nemotron and Kimi go on the NVIDIA key; both are on NVIDIA's list.
+_NVIDIA_CHAT = "https://integrate.api.nvidia.com/v1/chat/completions"
+_OLLAMA_CLOUD = "https://ollama.com"
+THINK_TIMEOUT_S = 540
+THINK_PROMPT_MAX = 20000
+THINK_MODELS = {
+    "deepseek-v4-pro": {"name": "DeepSeek V4 Pro", "link": "ollama", "model": "deepseek-v4-pro:0813"},
+    "deepseek-v4.1-flash": {"name": "DeepSeek V4.1 Flash", "link": "ollama", "model": "deepseek-v4.1-flash"},
+    "nemotron-3-ultra": {"name": "Nemotron 3 Ultra", "link": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b"},
+    "kimi-k3.1-pro": {"name": "Kimi K3.1 Pro", "link": "nvidia", "model": "moonshotai/kimi-k3.1-pro"},
+}
+_think_lock = asyncio.Lock()
+
+
+def _think_call(spec: dict, prompt: str, key: str) -> str:
+    """One question to the model, its answer back. The key is never logged."""
+    messages = [{"role": "user", "content": prompt}]
+    if spec["link"] == "ollama":
+        base = key.rstrip("/") if key.lower().startswith("http") else _OLLAMA_CLOUD
+        url, body = f"{base}/api/chat", {"model": spec["model"], "messages": messages, "stream": False}
+    else:
+        url, body = _NVIDIA_CHAT, {"model": spec["model"], "messages": messages, "max_tokens": 16384,
+                                   "stream": False}
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if not key.lower().startswith("http"):
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=THINK_TIMEOUT_S) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:600]
+        raise RuntimeError(f"{spec['link']} answered {exc.code}: {detail}") from exc
+    if spec["link"] == "ollama":
+        text = str((out.get("message") or {}).get("content") or "")
+    else:
+        choice = (out.get("choices") or [{}])[0]
+        text = str((choice.get("message") or {}).get("content") or "")
+    if not text.strip():
+        raise RuntimeError(f"{spec['name']} sent back no answer")
+    return text.strip()
+
+
+def _think_dir() -> Path:
+    return _TT_RENDERS_DIR / "answers"
+
+
+@app.get("/think/models")
+async def think_models():
+    return {"keys_in_bridge": {"nvidia": _keychain_has("nvidia"), "ollama": _keychain_has("ollama")},
+            "models": [{"id": k, "name": m["name"], "key": m["link"], "model": m["model"]}
+                       for k, m in THINK_MODELS.items()]}
+
+
+@app.get("/think/answers")
+async def think_answers(count: int = 30):
+    try:
+        lines = (_think_dir() / "asked.jsonl").read_text(encoding="utf-8").splitlines()[-max(1, min(count, 200)):]
+    except FileNotFoundError:
+        lines = []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return {"answers": out}
+
+
+@app.get("/think/answers/{name}")
+async def think_answer_file(name: str):
+    from fastapi.responses import FileResponse, JSONResponse
+    if not re.fullmatch(r"\d{1,4}\.txt", name) or not (_think_dir() / name).is_file():
+        return JSONResponse({"error": "no such answer"}, status_code=404)
+    return FileResponse(_think_dir() / name, media_type="text/plain; charset=utf-8")
+
+
+@app.post("/think/ask")
+async def think_ask(payload: dict):
+    """One question to DeepSeek or an NVIDIA text model. `from`, `model` and `prompt` are required."""
+    speaker = str(payload.get("from") or "").strip()
+    model_id = str(payload.get("model") or "").strip().lower()
+    prompt = str(payload.get("prompt") or "").strip()
+    if not speaker:
+        return {"ok": False, "error": "from is required"}
+    spec = THINK_MODELS.get(model_id)
+    if not spec:
+        return {"ok": False, "error": f"no model {model_id!r}; use one of {', '.join(THINK_MODELS)}"}
+    if not prompt:
+        return {"ok": False, "error": "the question is empty"}
+    if len(prompt) > THINK_PROMPT_MAX:
+        return {"ok": False, "error": f"the question is over {THINK_PROMPT_MAX} characters"}
+    key = _keychain_get(spec["link"])
+    if not key:
+        box = "NVIDIA" if spec["link"] == "nvidia" else "Ollama"
+        return {"ok": False, "error": f"No {box} key in the bridge. Paste it in the {box} box on the board."}
+    started = datetime.now()
+    try:
+        answer = await asyncio.to_thread(_think_call, spec, prompt, key)
+    except Exception as exc:
+        logger.warning("[THINK] %s for %s failed: %s", model_id, speaker, str(exc)[:300])
+        return {"ok": False, "model": model_id, "error": str(exc)[:700]}
+    async with _think_lock:
+        d = _think_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        number = max([int(p.stem) for p in d.glob("*.txt") if p.stem.isdigit()], default=0) + 1
+        text = (f"{spec['name']} ({spec['link']}: {spec['model']}), asked by {speaker}, "
+                f"{started.isoformat(timespec='seconds')}\n\nQUESTION\n{prompt}\n\nANSWER\n{answer}\n")
+        for root in [d] + [Path.home() / ".seat-minds" / s / "thunder-towers" / "answers" for s in TT_SEAT_COPIES]:
+            root.mkdir(parents=True, exist_ok=True)
+            part = root / f"{number}.txt.part"
+            part.write_text(text, encoding="utf-8")
+            part.replace(root / f"{number}.txt")
+        record = {"number": number, "file": f"{number}.txt", "model": model_id, "model_name": spec["name"],
+                  "key": spec["link"], "from": speaker, "prompt": prompt[:2000], "answer_start": answer[:1500],
+                  "chars": len(answer), "seconds": round((datetime.now() - started).total_seconds(), 1),
+                  "timestamp": datetime.now().isoformat()}
+        with (d / "asked.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    logger.info("[THINK] %s asked %s; answer %s (%d chars)", speaker, spec["name"], number, len(answer))
+    return {"ok": True, **record, "url": f"/think/answers/{number}.txt"}
+
+
+@app.get("/renders/thunder-towers/3d/{name}")
+async def tt_render_3d(name: str):
+    from fastapi.responses import FileResponse, JSONResponse
+    if not re.fullmatch(r"\d{1,3}\.glb", name) or not (_TT_RENDERS_DIR / "3d" / name).is_file():
+        return JSONResponse({"error": "no such model"}, status_code=404)
+    return FileResponse(_TT_RENDERS_DIR / "3d" / name, media_type="model/gltf-binary", filename=name)
+
+
+@app.get("/renders/thunder-towers/{name}")
+async def tt_render(name: str):
+    from fastapi.responses import FileResponse, JSONResponse
+    if not re.fullmatch(r"\d{1,3}\.jpg", name) or not (_TT_RENDERS_DIR / name).is_file():
+        return JSONResponse({"error": "no such render"}, status_code=404)
+    return FileResponse(_TT_RENDERS_DIR / name, media_type="image/jpeg")
+
+
 @app.get("/huddle/latest")
 async def huddle_latest():
     return {**huddle, "open": _huddle_open()} if huddle else {"open": False, "claims": []}
@@ -3198,7 +3540,7 @@ async def keys_status():
 @app.post("/keys")
 @app.post("/keys/activate")
 async def keys_activate(payload: dict):
-    """Drop one key into macOS Keychain and activate that link. No .env."""
+    """Drop one key into the bridge's memory only and activate that link. Never written anywhere."""
     link_id = str(payload.get("link") or payload.get("id") or "").strip().lower()
     secret = str(payload.get("key") or payload.get("secret") or "").strip()
     if link_id not in _LINKS:
@@ -3219,7 +3561,7 @@ async def keys_activate(payload: dict):
     if not ok:
         snap = _links_status()
         snap["ok"] = False
-        snap["error"] = err or "Keychain refused the drop"
+        snap["error"] = err or "The drop was refused"
         return snap
     _link_apply_runtime(link_id, secret)
     logger.info("[LINK] activated %s", link_id)

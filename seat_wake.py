@@ -39,6 +39,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -83,6 +84,91 @@ def is_code_ask(text: str) -> bool:
     return (text or "").lstrip().lower().startswith(WORK_MARK)
 
 
+# Renders on NVIDIA (Everett, 2026-12-04: "I want them to do our own updated"
+# renders). A seat cannot make web calls, so it writes a line
+#     RENDER: <model> | <what to draw>
+# in its answer. That line is not said on the board: it is posted here to the
+# bridge (POST /renders/thunder-towers/generate, from = the seat), which calls
+# NVIDIA with the key in the bridge's memory. The seat's spoken answer then says
+# what came of each one, in the bridge's words: the render's number, or why not.
+RENDER_LINE = re.compile(r"^\s*RENDER:\s*([A-Za-z0-9._-]+)\s*\|\s*(.+?)\s*$", re.MULTILINE)
+RENDER_MAX_PER_ANSWER = 3
+RENDER_TIMEOUT_S = 330
+RENDER_MODELS_HELP = (
+    "qwen-image (Qwen-Image), flux.1-dev (FLUX.1 dev), flux.1-schnell (FLUX.1 schnell, fast), "
+    "flux.2-klein-4b (FLUX.2 klein 4B), flux-3-image-klein (FLUX 3 Image Klein), and trellis "
+    "(TRELLIS, a 3D model file from a prompt of at most 77 characters)"
+)
+
+
+# Heavy work on DeepSeek and NVIDIA's text models (Everett, 2026-12-04: "So it's
+# not charging me usage ... with the DeepSeek for sure"). A seat writes
+#     ASK: <model> | <the whole question, with the numbers it needs>
+# and the bridge (POST /think/ask) sends it out on the key in its memory. The
+# answer is kept under that model's name as its own numbered file in the seat's
+# thunder-towers/answers folder and shown on the board; it is never said under the
+# seat's name. The seat's reply only says the answer's number, or why it failed.
+ASK_LINE = re.compile(r"^\s*ASK:\s*([A-Za-z0-9._-]+)\s*\|\s*(.+?)\s*$", re.MULTILINE)
+ASK_MAX_PER_ANSWER = 3
+ASK_TIMEOUT_S = 600
+ASK_MODELS_HELP = (
+    "deepseek-v4-pro (DeepSeek V4 Pro), deepseek-v4.1-flash (DeepSeek V4.1 Flash), "
+    "nemotron-3-ultra (NVIDIA Nemotron 3 Ultra) and kimi-k3.1-pro (Kimi K3.1 Pro)"
+)
+
+
+def _post_bridge(path: str, payload: dict, timeout: float) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(f"{BRIDGE}{path}", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": f"the bridge did not answer: {exc}"}
+
+
+def post_render(seat: str, model: str, prompt: str) -> dict:
+    return _post_bridge("/renders/thunder-towers/generate",
+                        {"from": seat, "model": model, "prompt": prompt}, RENDER_TIMEOUT_S)
+
+
+def post_ask(seat: str, model: str, prompt: str) -> dict:
+    return _post_bridge("/think/ask", {"from": seat, "model": model, "prompt": prompt}, ASK_TIMEOUT_S)
+
+
+def make_renders(seat: str, reply: str) -> str:
+    """Take the seat's RENDER: and ASK: lines out of its answer, send each one, and say what came of it."""
+    renders = RENDER_LINE.findall(reply or "")
+    asks = ASK_LINE.findall(reply or "")
+    if not renders and not asks:
+        return reply
+    said = re.sub(r"\n{3,}", "\n\n", ASK_LINE.sub("", RENDER_LINE.sub("", reply))).strip()
+    notes = []
+    for model, prompt in asks[:ASK_MAX_PER_ANSWER]:
+        out = post_ask(seat, model.strip().lower(), prompt.strip())
+        if out.get("ok"):
+            notes.append(f"I asked {out.get('model_name', model)}; its answer is number {out['number']} on the board.")
+            log.info("%s: asked %s, answer %s", seat, model, out.get("file"))
+        else:
+            notes.append(f"My question to {model} did not go through: {out.get('error', 'no reason given')}")
+            log.error("%s: ask to %s failed: %s", seat, model, str(out.get("error"))[:300])
+    if len(asks) > ASK_MAX_PER_ANSWER:
+        notes.append(f"I had {len(asks)} questions; only the first {ASK_MAX_PER_ANSWER} went out.")
+    for model, prompt in renders[:RENDER_MAX_PER_ANSWER]:
+        out = post_render(seat, model.strip().lower(), prompt.strip())
+        if out.get("ok"):
+            what = "3D model" if out.get("kind") == "3d" else "Render"
+            notes.append(f"{what} {out['number']} is made with {out.get('model_name', model)}.")
+            log.info("%s: render %s made with %s", seat, out.get("file"), model)
+        else:
+            notes.append(f"My render with {model} did not come out: {out.get('error', 'no reason given')}")
+            log.error("%s: render with %s failed: %s", seat, model, str(out.get("error"))[:300])
+    if len(renders) > RENDER_MAX_PER_ANSWER:
+        notes.append(f"I asked for {len(renders)} renders; only the first {RENDER_MAX_PER_ANSWER} were made.")
+    return (said + "\n\n" + " ".join(notes)).strip()
+
+
 _SPEAKER_NAMES = {
     "everett": "Everett",
     "dashboard": "Someone at the board",
@@ -120,7 +206,7 @@ if not log.handlers:
 
 
 def spoken_to_by() -> set:
-    raw = os.getenv("SEAT_WAKE_SPOKEN_TO_BY", "everett,dashboard")
+    raw = os.getenv("SEAT_WAKE_SPOKEN_TO_BY", "everett,dashboard,claude-duet")
     return {n.strip().lower() for n in raw.split(",") if n.strip()}
 
 
@@ -273,7 +359,20 @@ def _system_prompt(name: str) -> str:
         "to him there: plain spoken sentences, no markdown, no headings, no lists unless he "
         "asks for one. Keep it short unless he asks for more. Answer as yourself and never "
         "speak for another seat. You may read files to answer, but change nothing on this "
-        "machine from the board; if he asks for work, say what you would do."
+        "machine from the board; if he asks for work, say what you would do. "
+        "You can make a picture on NVIDIA when the work calls for one, such as a Thunder Towers "
+        "render: put a line of its own in your reply, RENDER: then the model, a bar, and what to "
+        f"draw, for example RENDER: flux.1-dev | <your prompt>. The models are {RENDER_MODELS_HELP}. "
+        "At most three in one reply. That line is not said on the board; the bridge makes the "
+        "render and your reply says its number or why it failed. Each new render lands in your "
+        "own thunder-towers folder as its number with .jpg (3D models in thunder-towers/3d as "
+        ".glb), next to the renders you already have, so you can open it and look at it. "
+        "Everett wants the heavy work, such as engineering math and long calculations, done on "
+        "his NVIDIA and DeepSeek keys rather than here: put a line of its own, ASK: then the "
+        f"model, a bar, and the whole question on that one line with every number it needs. "
+        f"The models are {ASK_MODELS_HELP}. At most three in one reply. The answer is kept "
+        "under that model's name in your thunder-towers/answers folder as its number with .txt "
+        "and shown on the board; it is not your words, so read it before you build on it."
     )
 
 
@@ -321,7 +420,7 @@ def ask_claude(seat: str, speaker: str, text: str, huddle: dict = None, extra: s
             if out.get("session_id"):
                 sid_file.write_text(out["session_id"])
             log.info("%s: Claude (%s) answered in %.1fs", seat, cfg["model"], took)
-            return reply[:max_chars]
+            return make_renders(seat, reply)[:max_chars]
         log.error("%s: Claude run failed (rc=%s, resume=%s): %s", seat, proc.returncode,
                   "--resume" in cmd, (proc.stderr or proc.stdout or "")[-400:].replace("\n", " "))
     return ""
